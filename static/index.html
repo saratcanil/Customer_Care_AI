@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Assistant</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f5f5f5;
+        }
+        .container {
+            background-color: white;
+            padding: 20px;
+            border-radius: 10px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        .button-container {
+            margin: 20px 0;
+            display: flex;
+            gap: 10px;
+        }
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            background-color: #007bff;
+            color: white;
+            transition: background-color 0.3s;
+        }
+        button:disabled {
+            background-color: #ccc;
+            cursor: not-allowed;
+        }
+        button:hover:not(:disabled) {
+            background-color: #0056b3;
+        }
+        #recordingStatus {
+            margin: 10px 0;
+            font-weight: bold;
+        }
+        #response {
+            margin-top: 20px;
+            padding: 15px;
+            border-radius: 5px;
+            background-color: #f8f9fa;
+        }
+        .detected-language {
+            color: #666;
+            font-style: italic;
+            margin-bottom: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Voice Assistant</h1>
+        <div class="button-container">
+            <button id="startRecording">Start Recording</button>
+            <button id="stopRecording" disabled>Stop Recording</button>
+        </div>
+        <div id="recordingStatus">Not recording</div>
+        <div id="response"></div>
+    </div>
+
+    <script>
+        let mediaRecorder;
+        let audioChunks = [];
+        let isRecording = false;
+
+        document.getElementById('startRecording').addEventListener('click', async () => {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: {
+                        channelCount: 1,
+                        sampleRate: 16000,
+                        sampleSize: 16,
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true
+                    }
+                });
+                
+                mediaRecorder = new MediaRecorder(stream, {
+                    mimeType: 'audio/webm',
+                    audioBitsPerSecond: 16000
+                });
+
+                audioChunks = []; // Clear previous chunks
+                
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data.size > 0) {
+                        audioChunks.push(event.data);
+                    }
+                };
+
+                mediaRecorder.onstop = async () => {
+                    try {
+                        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        console.log('Original audio size:', audioBlob.size);
+                        
+                        // Convert to WAV format
+                        const wavBlob = await convertToWav(audioBlob);
+                        console.log('WAV audio size:', wavBlob.size);
+                        
+                        if (wavBlob.size === 0) {
+                            displayError('No audio recorded. Please try again.');
+                            return;
+                        }
+                        
+                        displayResponse({ transcript: 'Processing your audio...', response: 'Please wait...' });
+                        
+                        const formData = new FormData();
+                        formData.append('audio', wavBlob, 'audio.wav');
+
+                        const response = await fetch('/process_audio', {
+                            method: 'POST',
+                            body: formData
+                        });
+
+                        if (!response.ok) {
+                            const errorData = await response.json();
+                            throw new Error(errorData.error || 'Server error');
+                        }
+
+                        const result = await response.json();
+                        displayResponse(result);
+                        if (result.audio) {
+                            playAudioResponse(result.audio);
+                        }
+                    } catch (error) {
+                        console.error('Error:', error);
+                        displayError(error.message || 'Error processing audio. Please try again.');
+                    } finally {
+                        audioChunks = [];
+                    }
+                };
+
+                mediaRecorder.start(1000); // Collect data in 1-second chunks
+                isRecording = true;
+                updateRecordingUI(true);
+                displayResponse({ transcript: 'Recording...', response: 'Speak now...' });
+                
+            } catch (error) {
+                console.error('Error:', error);
+                displayError('Error accessing microphone. Please check permissions.');
+            }
+        });
+
+        document.getElementById('stopRecording').addEventListener('click', () => {
+            if (mediaRecorder && isRecording) {
+                mediaRecorder.stop();
+                isRecording = false;
+                updateRecordingUI(false);
+                displayResponse({ transcript: 'Processing...', response: 'Please wait...' });
+            }
+        });
+
+        async function convertToWav(audioBlob) {
+            try {
+                console.log('Starting WAV conversion...');
+                console.log('Input blob type:', audioBlob.type);
+                console.log('Input blob size:', audioBlob.size);
+
+                const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                console.log('Audio context created, sample rate:', audioContext.sampleRate);
+                
+                const arrayBuffer = await audioBlob.arrayBuffer();
+                console.log('Array buffer created, size:', arrayBuffer.byteLength);
+                
+                const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+                console.log('Audio decoded:', {
+                    duration: audioBuffer.duration,
+                    numberOfChannels: audioBuffer.numberOfChannels,
+                    sampleRate: audioBuffer.sampleRate,
+                    length: audioBuffer.length
+                });
+
+                // Create WAV buffer with correct specifications
+                const targetSampleRate = 16000;
+                const numberOfChannels = 1;
+                const targetLength = Math.ceil(audioBuffer.duration * targetSampleRate);
+                
+                console.log('Creating WAV buffer with:', {
+                    targetSampleRate,
+                    numberOfChannels,
+                    targetLength
+                });
+
+                const offlineContext = new OfflineAudioContext(
+                    numberOfChannels,
+                    targetLength,
+                    targetSampleRate
+                );
+
+                // Create source buffer
+                const source = offlineContext.createBufferSource();
+                source.buffer = audioBuffer;
+                source.connect(offlineContext.destination);
+                source.start();
+
+                // Render audio
+                console.log('Rendering audio at correct sample rate...');
+                const renderedBuffer = await offlineContext.startRendering();
+                console.log('Audio rendered:', {
+                    duration: renderedBuffer.duration,
+                    numberOfChannels: renderedBuffer.numberOfChannels,
+                    sampleRate: renderedBuffer.sampleRate
+                });
+
+                // Convert to 16-bit PCM WAV
+                const wavData = audioBufferToWav(renderedBuffer);
+                const wavBlob = new Blob([wavData], { type: 'audio/wav' });
+                
+                console.log('WAV blob created:', {
+                    type: wavBlob.type,
+                    size: wavBlob.size
+                });
+                
+                return wavBlob;
+            } catch (error) {
+                console.error('Error in convertToWav:', error);
+                throw new Error(`Failed to convert audio: ${error.message}`);
+            }
+        }
+
+        function audioBufferToWav(buffer) {
+            const numberOfChannels = 1; // Force mono
+            const sampleRate = 16000; // Force 16kHz
+            const format = 1; // PCM
+            const bitsPerSample = 16;
+            const bytesPerSample = bitsPerSample / 8;
+            const blockAlign = numberOfChannels * bytesPerSample;
+            const byteRate = sampleRate * blockAlign;
+            const dataSize = buffer.length * blockAlign;
+            const headerSize = 44;
+            const wavData = new ArrayBuffer(headerSize + dataSize);
+            const view = new DataView(wavData);
+            
+            console.log('Creating WAV with parameters:', {
+                numberOfChannels,
+                sampleRate,
+                bitsPerSample,
+                dataSize,
+                totalSize: headerSize + dataSize
+            });
+            
+            // WAV header
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, format, true);
+            view.setUint16(22, numberOfChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, bitsPerSample, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataSize, true);
+            
+            // Write audio data
+            const offset = 44;
+            const channelData = buffer.getChannelData(0);
+            
+            console.log('Writing audio samples...');
+            for (let i = 0; i < buffer.length; i++) {
+                const sample = Math.max(-1, Math.min(1, channelData[i]));
+                const value = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
+                view.setInt16(offset + (i * bytesPerSample), value, true);
+            }
+            
+            console.log('WAV file created successfully');
+            return wavData;
+        }
+
+        function writeString(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        }
+
+        function updateRecordingUI(isRecording) {
+            const startButton = document.getElementById('startRecording');
+            const stopButton = document.getElementById('stopRecording');
+            const statusText = document.getElementById('recordingStatus');
+            
+            startButton.disabled = isRecording;
+            stopButton.disabled = !isRecording;
+            statusText.textContent = isRecording ? 'Recording... Speak now' : 'Not recording';
+            statusText.style.color = isRecording ? 'red' : 'black';
+        }
+
+        function displayResponse(result) {
+            const responseDiv = document.getElementById('response');
+            let html = '';
+            
+            if (result.detected_language) {
+                const languageName = {
+                    'ml-IN': 'Malayalam',
+                    'hi-IN': 'Hindi',
+                    'en-US': 'English'
+                }[result.detected_language] || result.detected_language;
+                
+                html += `<div class="detected-language">Detected Language: ${languageName}</div>`;
+            }
+            
+            html += `
+                <p><strong>You said:</strong> ${result.transcript}</p>
+                <p><strong>Response:</strong> ${result.response}</p>
+            `;
+            
+            responseDiv.innerHTML = html;
+        }
+
+        function displayError(error) {
+            const responseDiv = document.getElementById('response');
+            responseDiv.innerHTML = `<p style="color: red;"><strong>Error:</strong> ${error}</p>`;
+        }
+
+        function playAudioResponse(base64Audio) {
+            try {
+                const audio = new Audio('data:audio/mp3;base64,' + base64Audio);
+                audio.play().catch(error => {
+                    console.error('Error playing audio:', error);
+                });
+            } catch (error) {
+                console.error('Error creating audio:', error);
+            }
+        }
+    </script>
+</body>
+</html>

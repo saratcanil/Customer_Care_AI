@@ -1,0 +1,6 @@
+.env 
+demo_service_account.json 
+speech_to_text_demo.json 
+__pycache__/ 
+*.wav 
+*.mp3 
